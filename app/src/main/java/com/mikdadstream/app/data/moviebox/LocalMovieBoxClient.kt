@@ -564,13 +564,14 @@ object LocalMovieBoxClient {
         if (!indoProd && hasIndoSub) {
             val rdArr = data.optJSONArray("resourceDetectors")
             val rid = rdArr?.optJSONObject(0)?.optString("resourceId")?.takeIf { it.isNotBlank() }
-            val caps = if (rid != null) extCaptionsFor(id, rid, token, 1, 1) else null
-            val capsIndo = caps != null && (0 until caps.length()).any { i ->
-                val c = caps.optJSONObject(i) ?: return@any false
-                normalizedCaptionLang(c.optString("lan")) == "id" ||
-                    isIndoText(c.optString("lanName"))
-            }
-            if (!capsIndo) hasIndoSub = false
+            // get-ext-captions butuh id resource UGC/stream (positif); id
+            // resourceDetectors (negatif) ditolak server -> caption selalu kosong.
+            val caps = fetchCaptions(id, rid, token, 1, 1, quick = true)
+            val capsIndo = hasIndoCaption(caps)
+            // Hanya turunkan klaim bila server menjawab pasti (caps != null).
+            // Tanpa jawaban (jaringan/id tidak ditemukan) biarkan klaim apa
+            // adanya agar judul tidak hilang dari daftar.
+            if (caps != null && !capsIndo) hasIndoSub = false
         }
         // ID film asal + bahasa audio asli (semua versi dub/Hindi berbagi ID ini).
         val dubs = data.optJSONArray("dubs")
@@ -1621,7 +1622,160 @@ object LocalMovieBoxClient {
         }
     }
 
-    /** Panggil get-ext-captions di beberapa host sampai dapat list tidak kosong. */
+    /**
+     * Id resource untuk get-ext-captions = id RESOURCE UGC yang benar-benar
+     * diputar (positif), BUKAN resourceDetectors dari /subject-api/get.
+     *
+     * Sejak perubahan server, id negatif ditolak HTTP 400 "invalid resource id"
+     * sehingga permintaan caption selalu gagal dan menu Subtitle hanya berisi
+     * "Nonaktif". Id resource UGC (download-list / ugc-video-download) diterima
+     * dan memuat daftar extCaptions (termasuk "in_id" = Indonesia).
+     * Urutan: resource UGC episode ini dulu, lalu id stream play-info, terakhir
+     * resourceDetectors (untuk kompatibilitas server lama).
+     */
+    private val captionIdCache =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<String>>>()
+
+    private fun captionResourceIds(
+        subjectId: String,
+        rid: String?,
+        token: String,
+        se: Int,
+        ep: Int,
+        quick: Boolean,
+    ): List<String> {
+        val s = if (se > 0) se else 1
+        val e = if (ep > 0) ep else 1
+        val key = "$subjectId|$s|$e|$quick|${rid ?: ""}"
+        captionIdCache[key]?.let { (t, v) ->
+            if (System.currentTimeMillis() - t < 10 * 60_000L) return v
+        }
+        val base = activeHostOrFirst()
+        val ids = LinkedHashSet<String>()
+        fun addResources(item: JSONObject?) {
+            val arr = item?.optJSONArray("resources") ?: return
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                // Hanya resource yang benar-benar diputar (bukan iklan/trap).
+                if (r.optString("url").isBlank()) continue
+                r.optString("id").takeIf { it.isNotBlank() }?.let { ids.add(it) }
+            }
+        }
+        fun titleOf(o: JSONObject?): String =
+            o?.optString("epTitle")?.trim()?.uppercase(Locale.ROOT) ?: ""
+
+        runCatching {
+            val firstData = firstBySubject(subjectId)?.optJSONObject("data")
+            val ugcId = firstData?.optString("ugcVideoId")?.takeIf { it.isNotBlank() }
+            val collectionId = firstData?.optJSONObject("belongToCollection")
+                ?.optString("collectionId")?.takeIf { it.isNotBlank() }
+            if (collectionId != null) {
+                // quick = satu halaman saja (untuk verifikasi daftar film).
+                val maxPage = if (quick) 1 else 40
+                val items = ArrayList<JSONObject>()
+                var page = 1
+                while (page <= maxPage) {
+                    val data = collectionDownloadList(collectionId, page, 50)?.optJSONObject("data")
+                    val arr = data?.optJSONArray("items") ?: data?.optJSONArray("list") ?: break
+                    if (arr.length() == 0) break
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { items.add(it) }
+                    }
+                    if (arr.length() < 50) break
+                    page++
+                }
+                var matched = items.firstOrNull { titleOf(it) == "S${s}EP${e}" }
+                    ?: items.firstOrNull { val t = titleOf(it); t == "EP$e" || t == "E$e" }
+                    ?: items.firstOrNull { s <= 1 && titleOf(it) == "S1EP$e" }
+                // Fallback episode 1 musim 1 (film / episode tunggal).
+                if (matched == null && s <= 1 && e <= 1) {
+                    matched = items.firstOrNull { titleOf(it).startsWith("S1EP1") }
+                        ?: items.firstOrNull()
+                }
+                // quick tanpa judul episode cocok: pakai item pertama (cukup untuk
+                // memastikan caption Indonesia ada di judul ini).
+                if (matched == null && quick) matched = items.firstOrNull()
+                addResources(matched)
+            }
+            // Film / video tunggal: resource dari /ugc/video/download.
+            val allowFirst = collectionId == null || (s <= 1 && e <= 1)
+            if (ids.isEmpty() && allowFirst && ugcId != null) {
+                val dl = callJson(
+                    base,
+                    "/wefeed-mobile-bff/ugc/video/download?ugcVideoId=$ugcId",
+                    null,
+                    token,
+                    false,
+                )
+                val data = dl?.optJSONObject("data")
+                val arr = data?.optJSONArray("items") ?: data?.optJSONArray("list")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) addResources(arr.optJSONObject(i))
+                }
+            }
+        }.onFailure { Log.w(TAG, "captionResourceIds ugc error: ${it.message}") }
+
+        // quick: jangan pakai id play-info (sering hanya trailer) — hasil kosong
+        // dari id yang salah akan membuat judul dibuang dari daftar.
+        if (!quick && ids.isEmpty()) {
+            runCatching { fetchPlayInfo(base, subjectId, s, e, rid, token) }.getOrNull()
+                ?.optJSONObject("data")?.optJSONArray("streams")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.optString("id")?.takeIf { it.isNotBlank() }
+                            ?.let { ids.add(it) }
+                    }
+                }
+        }
+        if (!quick) rid?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
+        val list = ids.toList()
+        captionIdCache[key] = System.currentTimeMillis() to list
+        return list
+    }
+
+    /** Ada track Indonesia di daftar caption? ("in_id" -> "id"). */
+    private fun hasIndoCaption(caps: org.json.JSONArray?): Boolean {
+        if (caps == null) return false
+        for (i in 0 until caps.length()) {
+            val c = caps.optJSONObject(i) ?: continue
+            if (normalizedCaptionLang(c.optString("lan")) == "id" ||
+                isIndoText(c.optString("lanName"))
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Ambil daftar caption dari id resource yang tepat, utamakan yang punya
+     * track Indonesia (kualitas berbeda bisa punya set caption berbeda).
+     * null = tidak ada jawaban pasti (jaringan/id tidak ditemukan),
+     * daftar kosong = server memastikan tidak ada caption.
+     */
+    private fun fetchCaptions(
+        subjectId: String,
+        rid: String?,
+        token: String,
+        se: Int,
+        ep: Int,
+        quick: Boolean,
+    ): org.json.JSONArray? {
+        var answered = false
+        var fallback: org.json.JSONArray? = null
+        for (id in captionResourceIds(subjectId, rid, token, se, ep, quick)) {
+            val caps = extCaptionsFor(subjectId, id, token, se, ep) ?: continue
+            answered = true
+            if (hasIndoCaption(caps)) return caps
+            if (fallback == null && caps.length() > 0) fallback = caps
+        }
+        return fallback ?: if (answered) org.json.JSONArray() else null
+    }
+
+    /**
+     * Panggil get-ext-captions di beberapa host sampai ada jawaban pasti.
+     * Hasil `code=0` (walau daftar kosong) langsung dipakai: mengulang ke 7 host
+     * hanya membuang waktu dan memicu throttle server.
+     */
     private fun extCaptionsFor(subjectId: String, rid: String?, token: String, se: Int, ep: Int): org.json.JSONArray? {
         val base = activeHostOrFirst()
         val hostOrder = (listOf(base) + HOSTS).distinct()
@@ -1629,12 +1783,14 @@ object LocalMovieBoxClient {
             var pq = "/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=$subjectId"
             if (!rid.isNullOrBlank()) pq += "&resourceId=$rid"
             if (ep > 1) pq += "&se=${if (se > 0) se else 1}&ep=$ep"
-            val root = runCatching { callJson(h, pq, null, token, false) }.getOrNull()
-            val data = root?.optJSONObject("data")
+            val root = runCatching { callJson(h, pq, null, token, false) }.getOrNull() ?: continue
+            val data = root.optJSONObject("data")
             val caps = data?.optJSONArray("extCaptions")
                 ?: data?.optJSONArray("subTitleList")
                 ?: data?.optJSONArray("captions")
             if (caps != null && caps.length() > 0) return caps
+            // Jawaban pasti (host ini sudah menjawab): kosong = tidak ada caption.
+            if (root.optInt("code", -1) == 0) return caps ?: org.json.JSONArray()
         }
         return null
     }
@@ -1769,8 +1925,10 @@ object LocalMovieBoxClient {
                 // Episode > 1 tanpa resourceId sendiri tetap boleh bertanya
                 // dengan parameter se/ep (server memfilter per episode); yang
                 // dilarang hanyalah memakai packRid milik EPISODE 1 di atas.
-                // HANYA sumber langsung (subjek + resourceId milik video ini).
-                val caps = extCaptionsFor(subjectId, rid, token, se, ep)
+                // HANYA sumber langsung (subjek + resource milik video ini).
+                // Id untuk caption diambil dari resource UGC yang benar-benar
+                // diputar: id resourceDetectors sudah ditolak server.
+                val caps = fetchCaptions(subjectId, rid, token, se, ep, quick = false)
                 val out = captionsToTracks(caps).filterNot { isMalay(it.lang) }
                 Log.i(
                     TAG,
@@ -1793,7 +1951,7 @@ object LocalMovieBoxClient {
                     if (!origId.isNullOrBlank() && origId != subjectId) {
                         val origRid = episodeResourceId(origId, token, se, ep)
                             ?: subjectDetailDataForRid(origId, ep) ?: rid
-                        val origCaps = extCaptionsFor(origId, origRid, token, se, ep)
+                        val origCaps = fetchCaptions(origId, origRid, token, se, ep, quick = false)
                         val origOut = captionsToTracks(origCaps).filterNot { isMalay(it.lang) }
                         val origIndo = origOut.any {
                             !isMalay(it.lang) && (it.lang == "id" || it.label?.contains("ndonesi", true) == true)
